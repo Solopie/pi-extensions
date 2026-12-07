@@ -19,12 +19,14 @@
  * Install: ~/.pi/agent/extensions/goal/index.ts   (then /reload)
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { readFile } from "node:fs/promises";
+import type { ExtensionAPI, ExtensionContext, FileEntry } from "@earendil-works/pi-coding-agent";
 import {
 	createAgentSession,
 	DefaultResourceLoader,
 	getAgentDir,
 	ModelRuntime,
+	parseSessionEntries,
 	SessionManager,
 	truncateTail,
 } from "@earendil-works/pi-coding-agent";
@@ -126,6 +128,39 @@ function loadGoal(ctx: ExtensionContext): GoalState | null {
 
 function saveGoal(pi: ExtensionAPI, state: GoalState): void {
 	pi.appendEntry(ENTRY_TYPE, state);
+}
+
+/** Collect distinct objectives, including cleared goals and goals on other branches. */
+async function listGoalObjectives(ctx: ExtensionContext): Promise<string[]> {
+	const newest = new Map<string, number>();
+	function collect(entries: readonly FileEntry[]) {
+		for (const entry of entries) {
+			if (entry?.type !== "custom" || entry.customType !== ENTRY_TYPE) continue;
+			const state = entry.data as Partial<GoalState> | undefined;
+			if (typeof state?.objective !== "string" || !state.objective.trim()) continue;
+			const startedAt = typeof state.startedAt === "number" ? state.startedAt : 0;
+			newest.set(state.objective, Math.max(newest.get(state.objective) ?? 0, startedAt));
+		}
+	}
+
+	const manager = ctx.sessionManager;
+	const currentFile = manager.getSessionFile();
+	if (currentFile) {
+		const sessions = await SessionManager.list(manager.getCwd(), manager.getSessionDir());
+		for (const { path } of sessions) {
+			if (path === currentFile) continue;
+			// A session can be removed between discovery and reading it.
+			const content = await readFile(path, "utf8").catch((err) => {
+				if (err.code === "ENOENT") return "";
+				throw err;
+			});
+			if (!content.includes(ENTRY_TYPE)) continue;
+			const candidates = content.split("\n").filter((line) => line.includes(ENTRY_TYPE));
+			collect(parseSessionEntries(candidates.join("\n")));
+		}
+	}
+	collect(manager.getEntries());
+	return [...newest].sort((a, b) => b[1] - a[1]).map(([objective]) => objective);
 }
 
 // ---------------------------------------------------------------------------
@@ -1052,13 +1087,34 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("goal", {
 		description: "Set an objective Pi works toward until an auditor confirms it",
 		getArgumentCompletions: (prefix: string) => {
-			const items = ["status", "pause", "resume", "clear"]
+			const items = ["status", "pause", "resume", "clear", "list"]
 				.filter((s) => s.startsWith(prefix))
 				.map((v) => ({ value: v, label: v }));
 			return items.length > 0 ? items : null;
 		},
 		handler: async (args, ctx) => {
 			const arg = (args ?? "").trim();
+			if (arg === "list") {
+				if (!ctx.hasUI) {
+					ctx.ui.notify("Goal history requires an interactive editor.", "warning");
+					return;
+				}
+				const objectives = await listGoalObjectives(ctx);
+				if (objectives.length === 0) {
+					ctx.ui.notify("No previous goals found.", "info");
+					return;
+				}
+				const options = new Map(objectives.map((objective, index) => {
+					const preview = objective.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, " ").trim();
+					const label = preview.length > 100 ? `${preview.slice(0, 100)}…` : preview;
+					return [`${index + 1}. ${label}`, objective] as const;
+				}));
+				const selected = await ctx.ui.select("Reuse a goal (edit before submitting)", [...options.keys()]);
+				const objective = selected === undefined ? undefined : options.get(selected);
+				if (objective !== undefined) ctx.ui.setEditorText(`/goal ${objective}`);
+				return;
+			}
+
 			const goal = loadGoal(ctx);
 
 			if (arg === "" || arg === "status") {
